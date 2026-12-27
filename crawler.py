@@ -143,7 +143,12 @@ def build_session(cookie_path: Path, user_agent: str = DEFAULT_UA) -> requests.S
 
 
 def setup_edge(driver_path: str, headless: bool = False) -> webdriver.Edge:
-    service = Service(executable_path=driver_path)
+    driver_file = Path(driver_path)
+    if driver_file.is_file():
+        service = Service(executable_path=str(driver_file))
+    else:
+        # 未内置/未放置 msedgedriver 时，由 Selenium Manager 自动解析 Edge 驱动
+        service = Service()
     options = EdgeOptions()
     options.add_argument("lang=zh-CN,zh,en-US,en")
     options.add_argument("disable-blink-features=AutomationControlled")
@@ -233,14 +238,54 @@ def pin_content_to_markdown(pin: dict) -> str:
     return "\n\n".join(parts).strip()
 
 
-def request_json(session: requests.Session, url: str) -> dict:
-    r = session.get(url, timeout=20)
-    if r.status_code != 200:
-        raise RuntimeError(f"请求失败 {r.status_code}: {url}\n{r.text[:300]}")
-    obj = r.json()
-    if isinstance(obj, dict) and obj.get("error"):
-        raise RuntimeError(f"接口返回错误: {json.dumps(obj['error'], ensure_ascii=False)}")
-    return obj
+def request_json(
+    session: requests.Session,
+    url: str,
+    *,
+    retries: int = 4,
+) -> dict:
+    last_snippet = ""
+    for attempt in range(retries):
+        r = session.get(url, timeout=20)
+        last_snippet = r.text[:300]
+        if r.status_code == 200:
+            obj = r.json()
+            if isinstance(obj, dict) and obj.get("error"):
+                raise RuntimeError(
+                    f"接口返回错误: {json.dumps(obj['error'], ensure_ascii=False)}"
+                )
+            return obj
+        if r.status_code in (429, 500, 502, 503, 504) and attempt < retries - 1:
+            time.sleep(0.5 * (2**attempt))
+            continue
+        raise RuntimeError(f"请求失败 {r.status_code}: {url}\n{last_snippet}")
+
+
+def fetch_article_body_html(session: requests.Session, article_id: str) -> str:
+    """单篇文章接口，用于成员文章列表在带 include 正文时服务端 5xx 的兜底。"""
+    if not article_id:
+        return ""
+    url = f"https://www.zhihu.com/api/v4/articles/{article_id}?include=content"
+    try:
+        obj = request_json(session, url)
+    except RuntimeError:
+        return ""
+    return str(obj.get("content") or "")
+
+
+def enrich_post_items_content(
+    session: requests.Session,
+    items: list[CrawlItem],
+    progress_label: str,
+) -> None:
+    n = len(items)
+    for i, it in enumerate(items, 1):
+        body = fetch_article_body_html(session, it.id)
+        if body:
+            it.html_content = body
+        if i == 1 or i == n or i % 5 == 0:
+            print(f"[{progress_label}] 补齐正文 {i}/{n}")
+        time.sleep(0.25)
 
 
 def should_keep(item_dt: datetime | None, time_begin: datetime | None) -> bool:
@@ -728,16 +773,38 @@ def crawl_user(
 
     for content_type in contents:
         cfg = spec[content_type]
-        items = fetch_paginated(
-            session=session,
-            first_url=cfg["url"],
-            normalizer=cfg["normalizer"],
-            time_begin=time_begin,
-            progress_label=f"{url_token}/{content_type}",
-        )
+        label = f"{url_token}/{content_type}"
+        try:
+            items = fetch_paginated(
+                session=session,
+                first_url=cfg["url"],
+                normalizer=cfg["normalizer"],
+                time_begin=time_begin,
+                progress_label=label,
+            )
+        except RuntimeError as e:
+            # 部分账号在 members/.../articles 上带 include=data[*].content 会稳定 5xx，与客户端无关。
+            if content_type == "posts" and any(
+                f"请求失败 {code}" in str(e) for code in ("500", "502", "503", "504")
+            ):
+                list_url = (
+                    f"https://www.zhihu.com/api/v4/members/{url_token}/articles"
+                    "?limit=20&offset=0"
+                )
+                print(f"[{label}] 列表含正文参数时服务端错误，改用精简列表并逐篇拉取正文。")
+                items = fetch_paginated(
+                    session=session,
+                    first_url=list_url,
+                    normalizer=cfg["normalizer"],
+                    time_begin=time_begin,
+                    progress_label=label,
+                )
+                enrich_post_items_content(session, items, label)
+            else:
+                raise
         out_dir = output_root / USER_GROUP_DIR / user_dir_name / cfg["subdir"]
-        write_items(items, out_dir, f"{url_token}/{content_type}")
-        print(f"[{url_token}/{content_type}] 完成，文件数: {len(items)}，目录: {out_dir}")
+        write_items(items, out_dir, label)
+        print(f"[{label}] 完成，文件数: {len(items)}，目录: {out_dir}")
 
 
 def crawl_column(

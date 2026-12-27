@@ -41,7 +41,7 @@ pip install -r requirement.txt
 ./run.sh update-data
 ./run.sh update-data --output-dir data
 
-./run.sh user xi-bi-tang posts answers
+./run.sh user zui-hou-de-qing-yu-83-86 posts answers pins
 ./run.sh user xi-bi-tang pins --time-begin "2026-01-01 00:00:00"
 
 ./run.sh column c_1494255546366226432
